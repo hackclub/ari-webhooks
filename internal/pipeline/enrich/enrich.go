@@ -315,7 +315,7 @@ func (p *Pipeline) capture(ctx context.Context, submissionId string, settle bool
 			if !tracked {
 				continue
 			}
-			ht := p.Hackatime.FetchProjectSpansWindow(ctx, uid, projects, float64(startMs)/1000, float64(endMs)/1000, creditedClipIdsByMaker[makerId])
+			ht := p.Hackatime.FetchProjectSpansWindowExcludingClips(ctx, uid, projects, float64(startMs)/1000, float64(endMs)/1000, creditedClipIdsByMaker[makerId])
 			if !ht.OK {
 				htOk = false
 			}
