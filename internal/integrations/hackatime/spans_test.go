@@ -3,11 +3,13 @@ package hackatime
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"math"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 )
 
@@ -271,7 +273,7 @@ func TestFetchProjectSpansWindowCreditsCaseVariants(t *testing.T) {
 	defer srv.Close()
 
 	c := &Client{BaseUrl: srv.URL, AdminKey: "test"}
-	res := c.FetchProjectSpansWindow(context.Background(), "u1", []string{"game"}, 0, 5000, nil)
+	res := c.FetchProjectSpansWindow(context.Background(), "u1", []string{"game"}, 0, 5000)
 	if !res.OK || res.Source != "heartbeats" {
 		t.Fatalf("result: %+v", res)
 	}
@@ -295,7 +297,7 @@ func TestFetchProjectSpansWindowTreatsDeniedOracleAsAuthoritative(t *testing.T) 
 	defer srv.Close()
 
 	c := &Client{BaseUrl: srv.URL, AdminKey: "test"}
-	res := c.FetchProjectSpansWindow(context.Background(), "u1", []string{"app"}, 0, 5000, nil)
+	res := c.FetchProjectSpansWindow(context.Background(), "u1", []string{"app"}, 0, 5000)
 	if !res.OK || res.Source != "heartbeats" || len(res.Spans) != 0 {
 		t.Fatalf("a 403 oracle must not wedge an authoritative zero from the admin walk: %+v", res)
 	}
@@ -341,7 +343,7 @@ func TestFetchProjectSpansWindowLeavesOutCreditedLapseBeats(t *testing.T) {
 	defer srv.Close()
 
 	c := &Client{BaseUrl: srv.URL, AdminKey: "test"}
-	res := c.FetchProjectSpansWindow(context.Background(), "u1", []string{"game"}, 0, 5000, map[string]bool{"clip1": true})
+	res := c.FetchProjectSpansWindowExcludingClips(context.Background(), "u1", []string{"game"}, 0, 5000, map[string]bool{"clip1": true})
 	if !res.OK || res.Source != "heartbeats" {
 		t.Fatalf("the oracle still counts the synced beats, so the capture must stay trusted: %+v", res)
 	}
@@ -352,9 +354,79 @@ func TestFetchProjectSpansWindowLeavesOutCreditedLapseBeats(t *testing.T) {
 		t.Fatalf("LapseExcludedSeconds = %v, want the 720s the credited clip added to Hackatime", res.LapseExcludedSeconds)
 	}
 
-	all := c.FetchProjectSpansWindow(context.Background(), "u1", []string{"game"}, 0, 5000, nil)
+	all := c.FetchProjectSpansWindow(context.Background(), "u1", []string{"game"}, 0, 5000)
 	if totalOf(all.Spans) != 960 || all.LapseExcludedSeconds != 0 {
 		t.Fatalf("with no credited clips every beat counts: %+v", all)
+	}
+}
+
+// spansServer answers the oracle with oracleSeconds and the spans endpoint with one
+// span of spansSeconds, and counts how often the spans endpoint was asked.
+func spansServer(t *testing.T, heartbeats http.HandlerFunc, oracleSeconds, spansSeconds int, spansCalls *int) *httptest.Server {
+	t.Helper()
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/admin/v1/user/heartbeats", heartbeats)
+	mux.HandleFunc("/api/v1/users/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("content-type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/heartbeats/spans") {
+			*spansCalls++
+			fmt.Fprintf(w, `{"spans":[{"start_time":2000,"end_time":%d,"duration":%d}]}`, 2000+spansSeconds, spansSeconds)
+			return
+		}
+		fmt.Fprintf(w, `{"projects":[{"name":"game","total_seconds":%d}]}`, oracleSeconds)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+	return srv
+}
+
+// The spans endpoint carries no entities, so it cannot leave out a credited clip's
+// synced beats. With clips credited, a failed heartbeats walk must read as degraded
+// (the retry window stays open) rather than recover through it and pay the clip twice.
+func TestFetchProjectSpansWindowNeverRecoversThroughSpansWhileClipsAreCredited(t *testing.T) {
+	spansCalls := 0
+	srv := spansServer(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}, 720, 720, &spansCalls)
+	c := &Client{BaseUrl: srv.URL, AdminKey: "test"}
+
+	res := c.FetchProjectSpansWindowExcludingClips(context.Background(), "u1", []string{"game"}, 0, 5000, map[string]bool{"clip1": true})
+	if res.OK || len(res.Spans) != 0 || spansCalls != 0 {
+		t.Fatalf("with clips credited a failed walk must stay degraded and never ask the spans endpoint: %+v (spans calls %d)", res, spansCalls)
+	}
+	if !slices.Contains(res.Notes, "hackatime_lapse_dedup_needs_heartbeats") {
+		t.Fatalf("the reason must be surfaced as a note: %v", res.Notes)
+	}
+
+	plain := c.FetchProjectSpansWindow(context.Background(), "u1", []string{"game"}, 0, 5000)
+	if !plain.OK || plain.Source != "spans-api" || totalOf(plain.Spans) != 720 {
+		t.Fatalf("with no clips credited the spans recovery still runs: %+v", plain)
+	}
+}
+
+// A walk that reads short against the oracle normally recovers through the spans
+// endpoint. With clips credited it keeps the heartbeats answer instead, whose synced
+// beats are already left out.
+func TestFetchProjectSpansWindowKeepsHeartbeatsOverSpansWhileClipsAreCredited(t *testing.T) {
+	spansCalls := 0
+	page := []map[string]any{beatJson(1000, "game"), beatJson(1060, "game")}
+	for at := 2000.0; at <= 2600; at += 60 {
+		page = append(page, lapseBeatJson(at, "game", "clip one", "clip1"))
+	}
+	srv := spansServer(t, func(w http.ResponseWriter, r *http.Request) {
+		writeHeartbeatPage(w, page, false)
+	}, 9000, 9000, &spansCalls) // the oracle and spans endpoint both read far above the walk
+
+	c := &Client{BaseUrl: srv.URL, AdminKey: "test"}
+	res := c.FetchProjectSpansWindowExcludingClips(context.Background(), "u1", []string{"game"}, 0, 5000, map[string]bool{"clip1": true})
+	if !res.OK || res.Source != "heartbeats" || spansCalls != 0 {
+		t.Fatalf("with clips credited the short walk must be kept over the spans endpoint: %+v (spans calls %d)", res, spansCalls)
+	}
+	if got := totalOf(res.Spans); got != 60 {
+		t.Fatalf("credited = %v, want the 60s of coding with the clip's beats left out", got)
+	}
+	if !slices.Contains(res.Notes, "hackatime_spans_recovery_skipped_for_lapse") {
+		t.Fatalf("the skipped recovery must be surfaced as a note: %v", res.Notes)
 	}
 }
 

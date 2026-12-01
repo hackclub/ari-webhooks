@@ -418,13 +418,23 @@ func totalOf(spans []Span) float64 {
 	return total
 }
 
-// FetchProjectSpansWindow ports ari's hardened capture: heartbeats walk as the
-// primary source, cross-checked against the projects/details oracle, recovered
-// through the public spans endpoint when they disagree. OK false keeps the
-// retry window open instead of persisting a possible false zero. creditedClipIds
-// names the Lapse clips the ship already credits; their synced heartbeats are left
-// out of the returned spans so the same recording is not paid twice.
-func (c *Client) FetchProjectSpansWindow(ctx context.Context, userId string, projects []string, startTs, endTs float64, creditedClipIds map[string]bool) ProjectSpansResult {
+// FetchProjectSpansWindow is the capture with no Lapse clips to leave out. It keeps
+// the original signature so callers that never credit clips (the private
+// double-dip check) build unchanged.
+func (c *Client) FetchProjectSpansWindow(ctx context.Context, userId string, projects []string, startTs, endTs float64) ProjectSpansResult {
+	return c.FetchProjectSpansWindowExcludingClips(ctx, userId, projects, startTs, endTs, nil)
+}
+
+// FetchProjectSpansWindowExcludingClips ports ari's hardened capture: heartbeats
+// walk as the primary source, cross-checked against the projects/details oracle,
+// recovered through the public spans endpoint when they disagree. OK false keeps
+// the retry window open instead of persisting a possible false zero.
+// creditedClipIds names the Lapse clips the ship already credits; their synced
+// heartbeats are left out of the returned spans so the same recording is not paid
+// twice. The spans endpoint carries no entities, so it cannot tell those beats
+// apart: while clips are credited it is never used, and a capture that would need
+// it reads as degraded instead of paying the recording a second time.
+func (c *Client) FetchProjectSpansWindowExcludingClips(ctx context.Context, userId string, projects []string, startTs, endTs float64, creditedClipIds map[string]bool) ProjectSpansResult {
 	if c.off() {
 		return ProjectSpansResult{OK: true, Source: "none"}
 	}
@@ -535,7 +545,13 @@ func (c *Client) FetchProjectSpansWindow(ctx context.Context, userId string, pro
 		return true, all
 	}
 
+	// Synced Lapse beats are only separable on the heartbeats walk.
+	lapseBlocksSpansApi := len(creditedClipIds) > 0
+
 	if !hbOk {
+		if lapseBlocksSpansApi {
+			return withNotes(ProjectSpansResult{Source: "none"}, "hackatime_lapse_dedup_needs_heartbeats")
+		}
 		if recOk, recSpans := recover(); recOk {
 			return withNotes(ProjectSpansResult{OK: true, Spans: recSpans, Source: "spans-api"}, "hackatime_recovered_after_heartbeats_failure")
 		}
@@ -576,6 +592,9 @@ func (c *Client) FetchProjectSpansWindow(ctx context.Context, userId string, pro
 		if derivedS > 0 {
 			return withNotes(ProjectSpansResult{OK: true, Spans: derived, Source: "heartbeats", EntitySeconds: entitySeconds, AiDiscountedSeconds: aiRemoved, LapseExcludedSeconds: lapseExcluded, LapseRecordingSpans: recordingSpans})
 		}
+		if lapseBlocksSpansApi {
+			return withNotes(ProjectSpansResult{Source: "none"}, "hackatime_lapse_dedup_needs_heartbeats")
+		}
 		if recOk, recSpans := recover(); recOk {
 			if totalOf(recSpans) > 0 {
 				return withNotes(ProjectSpansResult{OK: true, Spans: recSpans, Source: "spans-api"}, "hackatime_zero_recovered")
@@ -590,6 +609,14 @@ func (c *Client) FetchProjectSpansWindow(ctx context.Context, userId string, pro
 		return withNotes(ProjectSpansResult{OK: true, Spans: derived, Source: "heartbeats", EntitySeconds: entitySeconds, AiDiscountedSeconds: aiRemoved, LapseExcludedSeconds: lapseExcluded, LapseRecordingSpans: recordingSpans})
 	}
 
+	if lapseBlocksSpansApi {
+		// keep the heartbeats answer, short or not: the spans endpoint would pay the clips again
+		if derivedS == 0 {
+			return withNotes(ProjectSpansResult{Source: "none"}, "hackatime_zero_contradicts_oracle")
+		}
+		return withNotes(ProjectSpansResult{OK: true, Spans: derived, Source: "heartbeats", EntitySeconds: entitySeconds, AiDiscountedSeconds: aiRemoved, LapseExcludedSeconds: lapseExcluded, LapseRecordingSpans: recordingSpans},
+			fmt.Sprintf("hackatime_short_vs_oracle_%dm_vs_%dm", jsRoundMinutes(derivedS), jsRoundMinutes(oracleS)), "hackatime_spans_recovery_skipped_for_lapse")
+	}
 	if recOk, recSpans := recover(); recOk && totalOf(recSpans) > derivedS {
 		return withNotes(ProjectSpansResult{OK: true, Spans: recSpans, Source: "spans-api"},
 			fmt.Sprintf("hackatime_recovered_via_spans_%dm_vs_%dm", jsRoundMinutes(totalOf(recSpans)), jsRoundMinutes(derivedS)))
